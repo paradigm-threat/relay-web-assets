@@ -1,9 +1,9 @@
 {
   "schema": "relay.web-assets.v1",
   "profile": "embed-no-react",
-  "builtAt": "2026-12-05T20:30:47Z",
+  "builtAt": "2026-12-18T14:19:34Z",
   "source": {
-    "monorepoCommit": "1c9d057b49416bfb1b029c58aa398dfd57a0bc84",
-    "relayRuntimeCommit": "6d50c45f46eb4dc81eecaadd85220218e7bf7828"
+    "monorepoCommit": "93247601fc4ce757b3c50ac79aad97673938c56c",
+    "relayRuntimeCommit": "4c14073cbb6e721240c0f9fe99357cb723b1c688"
   }
 }

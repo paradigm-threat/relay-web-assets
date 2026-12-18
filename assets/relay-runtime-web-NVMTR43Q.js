@@ -11,7 +11,7 @@ import {
   set_client_live,
   set_client_live_phase,
   set_theme_and_render
-} from "./chunk-677MIYJR.js";
+} from "./chunk-LNHLFU3K.js";
 import "./chunk-RPGBVRDM.js";
 
 // src/vendor/relay-gallery.js
@@ -1221,9 +1221,10 @@ function applyVnodeDomProps(el, tag, props, invokeHandler, onAfterInvoke) {
         }
         try {
           invokeHandler(handlerId);
+          clearHandlerFault(el);
         } catch (err) {
           console.error("[relay-runtime] Handler invocation failed:", err);
-          throw err;
+          showHandlerFault(el, eventType, err);
         }
         if (onAfterInvoke && consume_render_requested()) onAfterInvoke();
       });
@@ -1380,7 +1381,7 @@ async function fetchThemeYamlForHost(baseDir, branch) {
   if (branch) headers["X-Relay-Branch"] = branch;
   for (const p of paths) {
     try {
-      const resp = await fetch(resolveHookUrl(baseDir, p) + "?t=" + Date.now(), { headers });
+      const resp = await bootFetch(resolveHookUrl(baseDir, p) + "?t=" + Date.now(), { headers }, { retries: 1 });
       if (resp.ok) {
         const text = await resp.text();
         if (text && text.trim()) return text;
@@ -1452,6 +1453,66 @@ function moduleMapHas(moduleMap, rel) {
   return Object.prototype.hasOwnProperty.call(moduleMap, r) || Object.prototype.hasOwnProperty.call(moduleMap, `/${r}`);
 }
 var IMPORT_CLOSURE_MAX_MODULES = 256;
+var BOOT_FETCH_TIMEOUT_MS = 1e4;
+var BOOT_FETCH_RETRIES = 2;
+var _bootPending = /* @__PURE__ */ new Set();
+async function bootFetch(url, init = {}, opts = {}) {
+  _bootPending.add(url);
+  try {
+    return await bootFetchAttempts(url, init, opts);
+  } finally {
+    _bootPending.delete(url);
+  }
+}
+async function bootFetchAttempts(url, init, opts) {
+  const timeoutMs = opts.timeoutMs ?? BOOT_FETCH_TIMEOUT_MS;
+  const retries = opts.retries ?? BOOT_FETCH_RETRIES;
+  const backoffMs = opts.backoffMs ?? 300;
+  const fetchImpl = opts.fetch ?? globalThis.fetch;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (attempt > 0) {
+      await new Promise((r) => setTimeout(r, backoffMs * 2 ** (attempt - 1)));
+    }
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    let timer = null;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        if (ctrl) ctrl.abort();
+        reject(new Error(`timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
+    try {
+      const attemptRun = (async () => {
+        const resp2 = await fetchImpl(url, ctrl ? { ...init, signal: ctrl.signal } : init);
+        const nullBody = resp2.status === 204 || resp2.status === 205 || resp2.status === 304;
+        const body = nullBody ? null : await resp2.text();
+        return new Response(body, {
+          status: resp2.status,
+          statusText: resp2.statusText,
+          headers: resp2.headers
+        });
+      })();
+      attemptRun.catch(() => {
+      });
+      const resp = await Promise.race([attemptRun, deadline]);
+      if (resp.status >= 500 && attempt < retries) {
+        console.warn("[relay-runtime] boot fetch", resp.status, "\u2014 retrying:", url);
+        lastErr = new Error(`HTTP ${resp.status}`);
+        continue;
+      }
+      return resp;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries) {
+        console.warn("[relay-runtime] boot fetch failed \u2014 retrying:", url, String(err && err.message ? err.message : err));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr || new Error(`boot fetch failed: ${url}`);
+}
 async function preloadImportClosure(moduleMap, fetchSource, onLoaded) {
   const seen = /* @__PURE__ */ new Set();
   let frontier = Object.keys(moduleMap).filter((k) => !k.startsWith("/"));
@@ -1572,8 +1633,10 @@ function attachMediaHandler(el, eventName, props, key, invokeHandler, onAfterInv
         }
       }
       invokeHandler(handlerId);
+      clearHandlerFault(el);
     } catch (err) {
       console.error("[relay-runtime] video handler failed:", err);
+      showHandlerFault(el, eventName, err);
     }
     if (onAfterInvoke && consume_render_requested()) onAfterInvoke();
   });
@@ -1965,9 +2028,10 @@ function attachHandlersFromProps(el, tag, props, invokeHandler, onAfterInvoke) {
         }
         try {
           invokeHandler(handlerId);
+          clearHandlerFault(el);
         } catch (err) {
           console.error("[relay-runtime] Handler invocation failed:", err);
-          throw err;
+          showHandlerFault(el, eventType, err);
         }
         if (onAfterInvoke && consume_render_requested()) onAfterInvoke();
       });
@@ -2331,7 +2395,72 @@ function tryBuildParkNative(tag, props, invokeHandler, onAfterInvoke) {
     return builder(props || {}, invokeHandler, onAfterInvoke);
   } catch (err) {
     console.error("[relay-runtime] park native build failed:", tag, err);
-    return null;
+    return buildErrorBoundaryElement(tag, err);
+  }
+}
+function containedMessage(err) {
+  if (err == null) return "Unknown error";
+  let raw = typeof err === "string" ? err : err.message != null ? String(err.message) : String(err);
+  const wasmPrefix = "[relay-runtime] invoke_handler error: ";
+  if (raw.startsWith(wasmPrefix)) raw = raw.slice(wasmPrefix.length);
+  let msg = formatRuntimeErrorMessage(raw);
+  if (err && typeof err.stack === "string") {
+    const frame = err.stack.split("\n").map((l) => l.trim()).find((l) => /:\d+:\d+\)?$/.test(l) && !l.includes(msg));
+    if (frame) msg += `
+${frame.startsWith("at ") ? frame : `at ${frame}`}`;
+  }
+  return msg;
+}
+function buildErrorBoundaryElement(component, err) {
+  const message = containedMessage(err);
+  const el = document.createElement("div");
+  el.className = "relay-error-boundary";
+  el.setAttribute("role", "alert");
+  el.setAttribute("data-error-boundary", component);
+  el.setAttribute("data-error-message", message);
+  el.style.cssText = "padding:8px;background-color:#ffeeee;color:#cc0000;font:12px/1.4 system-ui,sans-serif;border-radius:4px;border:1px solid #cc0000;overflow-wrap:anywhere;text-align:left;";
+  const lines = message.split("\n").filter((l) => l.trim());
+  el.appendChild(document.createTextNode(`[${component}] ${lines.shift() || ""}`));
+  for (const line of lines) {
+    const row = document.createElement("div");
+    row.style.cssText = "font-family:ui-monospace,monospace;white-space:pre;";
+    row.textContent = line;
+    el.appendChild(row);
+  }
+  return el;
+}
+function containBuild(tag, build) {
+  try {
+    return build();
+  } catch (err) {
+    console.error(`[relay-runtime] contained <${tag}> error:`, err);
+    return buildErrorBoundaryElement(tag, err);
+  }
+}
+var _handlerFaults = /* @__PURE__ */ new WeakMap();
+function showHandlerFault(el, eventType, err) {
+  if (!el || typeof el.getBoundingClientRect !== "function" || !document.body) return;
+  clearHandlerFault(el);
+  const name = `on${eventType.charAt(0).toUpperCase()}${eventType.slice(1)}`;
+  const tagName = el.tagName ? el.tagName.toLowerCase() : "element";
+  const box = buildErrorBoundaryElement(`<${tagName}> ${name}`, err);
+  const r = el.getBoundingClientRect();
+  box.style.position = "absolute";
+  box.style.zIndex = "2147483000";
+  box.style.left = `${Math.max(4, r.left + window.scrollX)}px`;
+  box.style.top = `${r.bottom + window.scrollY + 4}px`;
+  box.style.maxWidth = `${Math.max(240, Math.min(560, window.innerWidth - 16))}px`;
+  box.style.boxShadow = "0 2px 8px #00000040";
+  box.title = "Click to dismiss";
+  box.addEventListener("click", () => clearHandlerFault(el));
+  document.body.appendChild(box);
+  _handlerFaults.set(el, box);
+}
+function clearHandlerFault(el) {
+  const prev = _handlerFaults.get(el);
+  if (prev) {
+    prev.remove();
+    _handlerFaults.delete(el);
   }
 }
 function vnodeToDom(v, invokeHandler = invoke_handler, onAfterInvoke = null) {
@@ -2354,24 +2483,24 @@ function vnodeToDom(v, invokeHandler = invoke_handler, onAfterInvoke = null) {
       return container;
     }
     if (tag === "relay-video-player") {
-      return buildRelayVideoPlayer(props || {}, invokeHandler, onAfterInvoke);
+      return containBuild(tag, () => buildRelayVideoPlayer(props || {}, invokeHandler, onAfterInvoke));
     }
     if (tag === "relay-audio-player") {
-      return buildRelayAudioPlayer(props || {}, invokeHandler, onAfterInvoke);
+      return containBuild(tag, () => buildRelayAudioPlayer(props || {}, invokeHandler, onAfterInvoke));
     }
     if (tag === "relay-pop-image") {
       try {
         installRelayGalleryHost();
       } catch (_) {
       }
-      return buildRelayPopImage(props || {});
+      return containBuild(tag, () => buildRelayPopImage(props || {}));
     }
     if (tag === "relay-image-gallery") {
       try {
         installRelayGalleryHost();
       } catch (_) {
       }
-      return buildRelayImageGallery(props || {});
+      return containBuild(tag, () => buildRelayImageGallery(props || {}));
     }
     const parkEl = tryBuildParkNative(tag, props || {}, invokeHandler, onAfterInvoke);
     if (parkEl) return parkEl;
@@ -2383,39 +2512,43 @@ function vnodeToDom(v, invokeHandler = invoke_handler, onAfterInvoke = null) {
       }
       return frag;
     }
-    const el = createVnodeDomElement(tag);
-    applyVnodeDomProps(el, tag, props, invokeHandler, onAfterInvoke);
-    appendVnodeDomChildren(el, props, children, invokeHandler, onAfterInvoke);
-    return el;
+    return containBuild(tag, () => {
+      const el = createVnodeDomElement(tag);
+      applyVnodeDomProps(el, tag, props, invokeHandler, onAfterInvoke);
+      appendVnodeDomChildren(el, props, children, invokeHandler, onAfterInvoke);
+      return el;
+    });
   }
   if (v.type === "element") {
     const rawTag = v.tag === "fragment" ? "div" : v.tag;
     if (rawTag === "relay-video-player") {
-      return buildRelayVideoPlayer(v.props || {}, invokeHandler, onAfterInvoke);
+      return containBuild(rawTag, () => buildRelayVideoPlayer(v.props || {}, invokeHandler, onAfterInvoke));
     }
     if (rawTag === "relay-audio-player") {
-      return buildRelayAudioPlayer(v.props || {}, invokeHandler, onAfterInvoke);
+      return containBuild(rawTag, () => buildRelayAudioPlayer(v.props || {}, invokeHandler, onAfterInvoke));
     }
     if (rawTag === "relay-pop-image") {
       try {
         installRelayGalleryHost();
       } catch (_) {
       }
-      return buildRelayPopImage(v.props || {});
+      return containBuild(rawTag, () => buildRelayPopImage(v.props || {}));
     }
     if (rawTag === "relay-image-gallery") {
       try {
         installRelayGalleryHost();
       } catch (_) {
       }
-      return buildRelayImageGallery(v.props || {});
+      return containBuild(rawTag, () => buildRelayImageGallery(v.props || {}));
     }
     const parkEl2 = tryBuildParkNative(rawTag, v.props || {}, invokeHandler, onAfterInvoke);
     if (parkEl2) return parkEl2;
-    const el = createVnodeDomElement(rawTag);
-    applyVnodeDomProps(el, rawTag, v.props, invokeHandler, onAfterInvoke);
-    appendVnodeDomChildren(el, v.props, v.children, invokeHandler, onAfterInvoke);
-    return el;
+    return containBuild(rawTag, () => {
+      const el = createVnodeDomElement(rawTag);
+      applyVnodeDomProps(el, rawTag, v.props, invokeHandler, onAfterInvoke);
+      appendVnodeDomChildren(el, v.props, v.children, invokeHandler, onAfterInvoke);
+      return el;
+    });
   }
   if (Array.isArray(v)) {
     const frag = document.createDocumentFragment();
@@ -2494,6 +2627,9 @@ function formatRuntimeErrorMessage(msg) {
 var _currentBootStatus = { phase: "idle", message: "", detail: "", progress: "" };
 function setBootStatus(container, { phase = "idle", message = "", detail = "", progress = "" } = {}) {
   _currentBootStatus = { phase, message, detail, progress };
+  if (phase === "live" && container && typeof container.querySelectorAll === "function") {
+    for (const p of container.querySelectorAll(":scope > [data-relay-boot-stall]")) p.remove();
+  }
   if (container && container.dataset) {
     container.dataset.relayBootPhase = phase;
     container.dataset.relayBootMessage = message;
@@ -2539,8 +2675,8 @@ function injectHostManifestFields(hooksManifest, container) {
   hooksManifest.relayBootDetail = boot.detail;
   hooksManifest.relayBootProgress = boot.progress;
 }
-function renderHookErrorUI(container, err, { keepContent = false, title = "Hook error" } = {}) {
-  if (!container) return;
+function renderHookErrorUI(container, err, { keepContent = false, title = "Hook error", hint: hintText = "" } = {}) {
+  if (!container) return null;
   const panel = document.createElement("div");
   panel.className = "relay-hook-error";
   panel.style.cssText = "font: 13px/1.5 ui-monospace, monospace; color: #ffb4b4; background: #2a0f0f;border: 1px solid #7f1d1d; border-radius: 6px; padding: 10px 12px; margin: 8px;white-space: pre-wrap; overflow-wrap: anywhere; text-align: left;";
@@ -2566,7 +2702,7 @@ function renderHookErrorUI(container, err, { keepContent = false, title = "Hook 
   }
   const hint = document.createElement("div");
   hint.style.cssText = "margin-top: 6px; color: #fca5a5; opacity: 0.8; font-size: 12px;";
-  hint.textContent = keepContent ? "Static server-rendered content is shown below; interactive features are unavailable." : "Details are also logged to the browser console.";
+  hint.textContent = hintText || (keepContent ? "Static server-rendered content is shown below; interactive features are unavailable." : "Details are also logged to the browser console.");
   panel.appendChild(hint);
   if (keepContent) {
     const existing = container.querySelector(":scope > .relay-hook-error");
@@ -2577,6 +2713,34 @@ function renderHookErrorUI(container, err, { keepContent = false, title = "Hook 
     container.className = (container.className || "") + " error";
     container.appendChild(panel);
   }
+  return panel;
+}
+var BOOT_STALL_MS = 2e4;
+function armBootStallWatchdog(container) {
+  if (!container || typeof setTimeout !== "function") return;
+  setTimeout(() => {
+    const st = getBootStatus(container);
+    if (st.phase === "live" || st.phase === "error") return;
+    const lines = [
+      `Boot has not finished after ${BOOT_STALL_MS / 1e3}s.`,
+      `Stuck at phase "${st.phase}": ${st.message || "(no message)"}${st.progress ? ` (${st.progress})` : ""}`
+    ];
+    if (st.detail) lines.push(st.detail);
+    const pending = [..._bootPending];
+    if (pending.length) {
+      lines.push(`Still waiting on ${pending.length} request(s):`);
+      for (const u of pending.slice(0, 8)) lines.push(`  ${u}`);
+    } else {
+      lines.push("No request is in flight; the runtime itself has not reported progress.");
+    }
+    console.error("[relay-runtime] boot stalled:", lines.join("\n"));
+    const panel = renderHookErrorUI(container, new Error(lines.join("\n")), {
+      keepContent: true,
+      title: "Still starting\u2026",
+      hint: "This notice disappears if the page finishes loading. Reload to try again."
+    });
+    if (panel) panel.dataset.relayBootStall = "1";
+  }, BOOT_STALL_MS);
 }
 async function renderHook(container, options = {}) {
   const {
@@ -2693,6 +2857,7 @@ async function renderHook(container, options = {}) {
     }
     setTimeout(fn, Math.min(timeoutMs || 120, 500));
   }
+  armBootStallWatchdog(container);
   try {
     setBootStatus(container, { phase: "wasm", message: "Preparing runtime\u2026" });
     try {
@@ -2718,7 +2883,7 @@ async function renderHook(container, options = {}) {
       let entryPath = effectivePath;
       try {
         if (!explicitHookPath && hookHostSameOrigin) {
-          const optsResp = await fetch(baseDir, { method: "OPTIONS", headers: branchHeaders });
+          const optsResp = await bootFetch(baseDir, { method: "OPTIONS", headers: branchHeaders }, { timeoutMs: 4e3, retries: 0 });
           if (optsResp.ok) {
             let p = optsResp.headers.get("x-hook-path") || optsResp.headers.get("x-relay-hook-path");
             if (!p && optsResp.headers.get("content-type")?.includes("application/json")) {
@@ -2732,7 +2897,7 @@ async function renderHook(container, options = {}) {
       }
       hooksManifest = { hooks: [] };
       const hooksUrl = resolveHookUrl(baseDir, "hooks.json") + cacheBust;
-      const hooksResp = await fetch(hooksUrl, { headers: branchHeaders }).catch(() => null);
+      const hooksResp = await bootFetch(hooksUrl, { headers: branchHeaders }).catch(() => null);
       if (hooksResp && hooksResp.ok) {
         try {
           hooksManifest = await hooksResp.json();
@@ -2761,7 +2926,7 @@ async function renderHook(container, options = {}) {
         hookEntries.map(async (h) => {
           const u = resolveHookUrl(baseDir, h.path) + cacheBust;
           try {
-            const resp = await fetch(u, { headers: branchHeaders });
+            const resp = await bootFetch(u, { headers: branchHeaders });
             if (resp.ok) {
               putModule(h.path, await resp.text());
             } else {
@@ -2782,7 +2947,7 @@ async function renderHook(container, options = {}) {
       effectivePath = keyFromPath(entryPath);
       if (!moduleMap[effectivePath]) {
         const srcUrl = resolveHookUrl(baseDir, entryPath) + cacheBust;
-        const srcResp = await fetch(srcUrl, { headers: branchHeaders });
+        const srcResp = await bootFetch(srcUrl, { headers: branchHeaders });
         if (!srcResp.ok) throw await hookFetchError(srcResp, srcUrl);
         source = await srcResp.text();
         putModule(entryPath, source);
@@ -2797,7 +2962,7 @@ async function renderHook(container, options = {}) {
       await preloadImportClosure(
         moduleMap,
         async (rel) => {
-          const resp = await fetch(resolveHookUrl(baseDir, rel) + cacheBust, { headers: branchHeaders });
+          const resp = await bootFetch(resolveHookUrl(baseDir, rel) + cacheBust, { headers: branchHeaders });
           if (!resp.ok) {
             console.warn("[relay-runtime] import closure fetch failed:", rel, resp.status);
             return null;
@@ -2840,12 +3005,12 @@ async function renderHook(container, options = {}) {
       }
     } else {
       const url = resolveUrl(baseUrl, effectivePath);
-      const r = await fetch(url);
+      const r = await bootFetch(url);
       if (!r.ok) throw await hookFetchError(r, url);
       source = await r.text();
       putModuleInMap(moduleMap, effectivePath, source);
       await preloadImportClosure(moduleMap, async (rel) => {
-        const resp = await fetch(resolveUrl(baseUrl, rel));
+        const resp = await bootFetch(resolveUrl(baseUrl, rel));
         if (!resp.ok) {
           console.warn("[relay-runtime] import closure fetch failed:", rel, resp.status);
           return null;
@@ -3054,8 +3219,8 @@ async function bootstrap(options = {}) {
     const appUrl = resolveUrl(baseUrl, appPath);
     const cacheBust = "?t=" + Date.now();
     const [hooksResp, appResp] = await Promise.all([
-      fetch(hooksUrl + cacheBust),
-      fetch(appUrl + cacheBust)
+      bootFetch(hooksUrl + cacheBust),
+      bootFetch(appUrl + cacheBust)
     ]);
     if (!hooksResp.ok) {
       console.warn("[relay-runtime] hooks fetch failed:", hooksResp.status, hooksUrl);
@@ -3071,7 +3236,7 @@ async function bootstrap(options = {}) {
       bootHooks.map(async (h) => {
         const url = resolveUrl(baseUrl, h.path) + cacheBust;
         try {
-          const resp = await fetch(url);
+          const resp = await bootFetch(url);
           if (resp.ok) {
             putModuleInMap(moduleMap, h.path, await resp.text());
           } else {
@@ -3088,7 +3253,7 @@ async function bootstrap(options = {}) {
     await preloadImportClosure(moduleMap, async (rel) => {
       const url = resolveUrl(baseUrl, rel) + cacheBust;
       try {
-        const resp = await fetch(url);
+        const resp = await bootFetch(url);
         if (!resp.ok) {
           console.warn("[relay-runtime] import closure fetch failed:", rel, resp.status, url);
           return null;
@@ -3241,9 +3406,14 @@ function installEmbedActionDelegation(root, onThemeChange) {
   });
 }
 export {
+  BOOT_FETCH_RETRIES,
+  BOOT_FETCH_TIMEOUT_MS,
+  BOOT_STALL_MS,
   IMPORT_CLOSURE_MAX_MODULES,
   applyVnodePatches,
+  bootFetch,
   bootstrap,
+  buildErrorBoundaryElement,
   computeVnodePatches,
   documentFor,
   ensureStyleElement,
@@ -3279,4 +3449,4 @@ export {
   vnodeToDom,
   yieldForInteractive
 };
-//# sourceMappingURL=relay-runtime-web-4FBQF4VU.js.map
+//# sourceMappingURL=relay-runtime-web-NVMTR43Q.js.map
